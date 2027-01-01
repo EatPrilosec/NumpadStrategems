@@ -6,6 +6,7 @@ import platform
 # Data files to include (platform-specific)
 datas_list = [
     ('Resupply.png', '.'),  # Include PNG for run-time use on Linux/bundle directory
+    ('StrategmsRaw.html.gz', '.'),  # Bundled fallback snapshot if Steam rate-limits (HTTP 429)
 ]
 
 # Only include desktop file on Linux

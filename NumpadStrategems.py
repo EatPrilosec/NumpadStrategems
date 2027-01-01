@@ -18,6 +18,8 @@ os.environ["QT_LOGGING_RULES"] = "qt.gui.imageio=false"
 import re
 import time
 import html as html_module
+import gzip
+import email.utils
 import platform
 import configparser
 import shutil
@@ -36,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Tuple
 
 # Version
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 GITHUB_REPO = "EatPrilosec/NumpadStrategems"
 
 # ─── Third-party imports ────────────────────────────────────────────────────
@@ -90,11 +92,20 @@ except ImportError:
 
 SCRIPT_NAME = "NumpadStrategems"
 STEAM_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id=3161075951"
+GITHUB_HTML_FALLBACK_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/master/StrategmsRaw.html.gz"
+BUNDLED_HTML_SNAPSHOT = "StrategmsRaw.html.gz"
 STEAM_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Upgrade-Insecure-Requests": "1",
 }
+IMAGE_HEADERS = {
+    "User-Agent": STEAM_HEADERS["User-Agent"],
+    "Accept": "image/avif,image/webp,image/png,image/*,*/*;q=0.8",
+    "Accept-Language": STEAM_HEADERS["Accept-Language"],
+}
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 # Direction code image URL → letter mapping
 CODE_MAP = {
@@ -225,6 +236,53 @@ def get_icon_path() -> Optional[Path]:
         return source_icon
     
     return None
+
+
+def get_bundled_resource_path(filename: str) -> Optional[Path]:
+    """Return path to a bundled data file (PyInstaller _MEIPASS or source directory)."""
+    if getattr(sys, 'frozen', False):
+        bundle_path = Path(sys._MEIPASS) / filename
+        if bundle_path.exists():
+            return bundle_path
+    source_path = Path(__file__).parent / filename
+    if source_path.exists():
+        return source_path
+    return None
+
+
+def _parse_retry_after(header_value: Optional[str], default_wait: float, max_wait: float = 15.0) -> float:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date), clamped to [1.0, max_wait]."""
+    if not header_value:
+        return min(default_wait, max_wait)
+    raw = header_value.strip()
+    try:
+        secs = float(raw)
+        return max(1.0, min(secs, max_wait))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt is not None:
+            now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+            secs = (dt - now).total_seconds()
+            if secs > 0:
+                return max(1.0, min(secs, max_wait))
+    except Exception:
+        pass
+    return min(default_wait, max_wait)
+
+
+def _format_request_error(exc: Exception) -> str:
+    """Return a concise, human-readable summary of an HTTP/network error."""
+    if isinstance(exc, requests.HTTPError) and exc.response is not None:
+        code = exc.response.status_code
+        reason = exc.response.reason or ""
+        return f"HTTP {code} {reason}".strip()
+    if isinstance(exc, requests.Timeout):
+        return "Request timed out"
+    if isinstance(exc, requests.ConnectionError):
+        return "Connection error"
+    return str(exc)
 
 
 def safe_filename(name: str) -> str:
@@ -577,37 +635,198 @@ class InitWorker(QThread):
 
     # ── helpers ──
 
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, waking promptly if interruption is requested."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.isInterruptionRequested():
+                return False
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+        return not self.isInterruptionRequested()
+
+    def _request_with_retry(
+        self,
+        session: requests.Session,
+        url: str,
+        headers: Dict[str, str],
+        timeout: int,
+        max_attempts: int = 3,
+        base_delay: float = 2.0,
+        max_delay: float = 10.0,
+        skip_long_retry_after: bool = False,
+        on_retry=None,
+    ) -> requests.Response:
+        """GET a URL with retry/backoff for HTTP 429, 5xx, and transient network errors."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, max_attempts + 1):
+            if self.isInterruptionRequested():
+                raise InterruptedError("Download cancelled")
+            try:
+                resp = session.get(url, headers=headers, timeout=timeout)
+                if resp.status_code in RETRYABLE_STATUS_CODES:
+                    retry_after_hdr = resp.headers.get("Retry-After")
+                    if attempt >= max_attempts:
+                        resp.raise_for_status()
+                    # If server explicitly asks to wait longer than max_delay and a fallback exists, fail fast
+                    if skip_long_retry_after and retry_after_hdr:
+                        try:
+                            if float(retry_after_hdr.strip()) > max_delay:
+                                resp.raise_for_status()
+                        except ValueError:
+                            pass
+                    delay = _parse_retry_after(
+                        retry_after_hdr,
+                        base_delay * (2 ** (attempt - 1)),
+                        max_wait=max_delay,
+                    )
+                    if on_retry:
+                        on_retry(resp.status_code, attempt + 1, max_attempts, delay)
+                    if not self._sleep_interruptible(delay):
+                        raise InterruptedError("Download cancelled")
+                    continue
+
+                resp.raise_for_status()
+                return resp
+            except requests.HTTPError as exc:
+                last_exc = exc
+                status = exc.response.status_code if exc.response is not None else None
+                if status not in RETRYABLE_STATUS_CODES or attempt >= max_attempts:
+                    raise
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_exc = exc
+                if attempt >= max_attempts:
+                    raise
+                delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+                if on_retry:
+                    on_retry(None, attempt + 1, max_attempts, delay)
+                if not self._sleep_interruptible(delay):
+                    raise InterruptedError("Download cancelled")
+        assert last_exc is not None
+        raise last_exc
+
+    @staticmethod
+    def _decode_snapshot_bytes(raw: bytes) -> Optional[bytes]:
+        """Decompress (if gzipped) and validate a StrategmsRaw.html payload."""
+        try:
+            data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
+            text = data.decode("utf-8", errors="replace")
+            if len(text) >= 1000 and "bb_table_tr" in text:
+                return data
+        except Exception:
+            pass
+        return None
+
+    def _try_github_fallback(self, session: requests.Session, html_path: Path) -> bool:
+        """Try fetching the gzipped fallback HTML snapshot from GitHub."""
+        self.html_progress.emit("HTML Download: Trying GitHub mirror...")
+        try:
+            resp = session.get(
+                GITHUB_HTML_FALLBACK_URL,
+                headers={"User-Agent": f"{SCRIPT_NAME}/{VERSION}"},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = self._decode_snapshot_bytes(resp.content)
+            if data is None:
+                return False
+            html_path.write_bytes(data)
+            self.html_progress.emit("HTML Download: Loaded from GitHub mirror")
+            return True
+        except Exception:
+            return False
+
+    def _try_bundled_fallback(self, html_path: Path) -> bool:
+        """Try extracting the bundled offline HTML snapshot."""
+        bundled = get_bundled_resource_path(BUNDLED_HTML_SNAPSHOT)
+        if not bundled:
+            return False
+        try:
+            data = self._decode_snapshot_bytes(bundled.read_bytes())
+            if data is None:
+                return False
+            html_path.write_bytes(data)
+            self.html_progress.emit("HTML Download: Loaded from bundled snapshot")
+            return True
+        except Exception:
+            return False
+
     def _grab_html(self) -> bool:
         html_path = self.data_dir / "StrategmsRaw.html"
-        need_download = not html_path.exists()
-        if not need_download:
+        has_valid_cache = False
+        need_download = True
+
+        if html_path.exists():
             try:
                 content = html_path.read_text(encoding="utf-8", errors="replace")
-                if len(content) < 1000 or "bb_table_tr" not in content:
-                    need_download = True
-                else:
+                if len(content) >= 1000 and "bb_table_tr" in content:
+                    has_valid_cache = True
                     mtime = datetime.fromtimestamp(html_path.stat().st_mtime)
                     need_download = (datetime.now() - mtime) > timedelta(days=7)
             except Exception:
+                has_valid_cache = False
                 need_download = True
 
-        if need_download:
-            self.html_progress.emit("HTML Download: Downloading from Steam...")
+        if not need_download:
+            self.html_progress.emit("HTML Download: Using cached version")
+            return False
+
+        self.html_progress.emit("HTML Download: Downloading from Steam...")
+        has_bundled = get_bundled_resource_path(BUNDLED_HTML_SNAPSHOT) is not None
+        # Keep retries brief when we have a cache or bundled snapshot to fall back to
+        max_attempts = 2 if (has_valid_cache or has_bundled) else 3
+
+        def _on_retry(status, next_attempt, total_attempts, delay):
+            if status == 429:
+                self.html_progress.emit(
+                    f"HTML Download: Steam rate-limited (429), retrying in {delay:.0f}s ({next_attempt}/{total_attempts})..."
+                )
+            elif status:
+                self.html_progress.emit(
+                    f"HTML Download: Steam HTTP {status}, retrying in {delay:.0f}s ({next_attempt}/{total_attempts})..."
+                )
+            else:
+                self.html_progress.emit(
+                    f"HTML Download: Connection issue, retrying in {delay:.0f}s ({next_attempt}/{total_attempts})..."
+                )
+
+        with requests.Session() as session:
             try:
-                resp = requests.get(STEAM_URL, headers=STEAM_HEADERS, timeout=30)
-                resp.raise_for_status()
+                resp = self._request_with_retry(
+                    session,
+                    STEAM_URL,
+                    headers=STEAM_HEADERS,
+                    timeout=30,
+                    max_attempts=max_attempts,
+                    base_delay=2.0,
+                    max_delay=10.0,
+                    skip_long_retry_after=(has_valid_cache or has_bundled),
+                    on_retry=_on_retry,
+                )
                 text = resp.text
                 if "bb_table_tr" not in text:
                     raise ValueError("Steam response missing expected guide content")
                 html_path.write_bytes(resp.content)
                 self.html_progress.emit("HTML Download: Complete")
                 return True
-            except Exception as e:
-                self.html_progress.emit(f"HTML Download: Failed ({e})")
+            except InterruptedError:
+                self.html_progress.emit("HTML Download: Cancelled")
                 return False
-        else:
-            self.html_progress.emit("HTML Download: Using cached version")
-            return False
+            except Exception as e:
+                short_err = _format_request_error(e)
+                if has_valid_cache:
+                    self.html_progress.emit(
+                        f"HTML Download: Steam unavailable ({short_err}), using cached version"
+                    )
+                    return False
+
+                # No local cache — try GitHub mirror, then bundled offline snapshot
+                if self._try_github_fallback(session, html_path):
+                    return True
+                if self._try_bundled_fallback(html_path):
+                    return True
+
+                self.html_progress.emit(f"HTML Download: Failed ({short_err})")
+                return False
 
     def _ensure_placeholders(self):
         self.icon_dir.mkdir(parents=True, exist_ok=True)
@@ -708,32 +927,45 @@ class InitWorker(QThread):
         total = len(self.strategems)
         downloaded = skipped = 0
 
-        for i, s in enumerate(self.strategems):
-            if not s.icon_url:
-                skipped += 1
-                continue
+        with requests.Session() as session:
+            for i, s in enumerate(self.strategems):
+                if self.isInterruptionRequested():
+                    break
+                if not s.icon_url:
+                    skipped += 1
+                    continue
 
-            fname = safe_filename(s.name) + ".png"
-            dest = self.icon_dir / fname
-            color = self.db.get(s.name, "Color", "Yellow")
-            color_dest = self.icon_dir / color / fname
+                fname = safe_filename(s.name) + ".png"
+                dest = self.icon_dir / fname
+                color = self.db.get(s.name, "Color", "Yellow")
+                color_dest = self.icon_dir / color / fname
 
-            if dest.exists() or color_dest.exists():
-                skipped += 1
-                continue
+                if dest.exists() or color_dest.exists():
+                    skipped += 1
+                    continue
 
-            try:
-                resp = requests.get(s.icon_url, headers=STEAM_HEADERS, timeout=15)
-                resp.raise_for_status()
-                dest.write_bytes(resp.content)
-                downloaded += 1
-            except Exception:
-                skipped += 1
+                try:
+                    resp = self._request_with_retry(
+                        session,
+                        s.icon_url,
+                        headers=IMAGE_HEADERS,
+                        timeout=15,
+                        max_attempts=3,
+                        base_delay=1.0,
+                        max_delay=8.0,
+                    )
+                    head = resp.content[:32].lstrip().lower()
+                    if not resp.content or head.startswith((b"<html", b"<!doctype")):
+                        raise ValueError("Icon response was not image data")
+                    dest.write_bytes(resp.content)
+                    downloaded += 1
+                except Exception:
+                    skipped += 1
 
-            if (i + 1) % 5 == 0:
-                self.download_progress.emit(
-                    f"Icon Download: {downloaded}/{total} ({skipped} skipped)"
-                )
+                if (i + 1) % 5 == 0:
+                    self.download_progress.emit(
+                        f"Icon Download: {downloaded}/{total} ({skipped} skipped)"
+                    )
 
         self.download_progress.emit(
             f"Icon Download: Complete ({downloaded} downloaded, {skipped} skipped)"
@@ -1602,29 +1834,33 @@ class NagaConfigDialog(QDialog):
 
 class StatusWindow(QDialog):
     dismissed = pyqtSignal()
+    retry_requested = pyqtSignal()
 
     def __init__(self, settings: Settings, parent=None):
         super().__init__(parent)
         self.settings = settings
         self.setWindowTitle("Parsing Strategems")
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
         self.html_label = QLabel("HTML Download: Checking...")
         self.ini_label = QLabel("DB Generation: Waiting...")
         self.icon_label = QLabel("Placeholder Generation: Waiting...")
         self.dl_label = QLabel("Icon Download: Waiting...")
-        layout.addWidget(self.html_label)
-        layout.addWidget(self.ini_label)
-        layout.addWidget(self.icon_label)
-        layout.addWidget(self.dl_label)
+        for lbl in (self.html_label, self.ini_label, self.icon_label, self.dl_label):
+            lbl.setWordWrap(True)
+            layout.addWidget(lbl)
 
         row = QHBoxLayout()
         self.auto_close_cb = QCheckBox("Auto-close when complete")
         self.auto_close_cb.setChecked(settings.getbool("Settings", "AutoClose", True))
         self.auto_close_cb.toggled.connect(self._on_auto_close_toggled)
         row.addWidget(self.auto_close_cb)
+        self.retry_btn = QPushButton("Retry")
+        self.retry_btn.clicked.connect(self._on_retry)
+        self.retry_btn.hide()
+        row.addWidget(self.retry_btn)
         self.dismiss_btn = QPushButton("Dismiss")
         self.dismiss_btn.clicked.connect(self._on_dismiss)
         row.addWidget(self.dismiss_btn)
@@ -1639,6 +1875,26 @@ class StatusWindow(QDialog):
         self._auto_close_timer: Optional[QTimer] = None
         self._already_dismissed = False
         self._init_complete = False
+
+    def _on_retry(self):
+        self.reset_for_retry()
+        self.retry_requested.emit()
+
+    def show_failure(self):
+        self._init_complete = False
+        self._stop_timer()
+        self.retry_btn.show()
+        self.adjustSize()
+
+    def reset_for_retry(self):
+        self._init_complete = False
+        self._stop_timer()
+        self.retry_btn.hide()
+        self.html_label.setText("HTML Download: Checking...")
+        self.ini_label.setText("DB Generation: Waiting...")
+        self.icon_label.setText("Placeholder Generation: Waiting...")
+        self.dl_label.setText("Icon Download: Waiting...")
+        self.adjustSize()
 
     def _on_auto_close_toggled(self, checked):
         self.settings.set("Settings", "AutoClose", int(checked))
@@ -2901,6 +3157,8 @@ class App:
         self.status_win: Optional[StatusWindow] = None
         self.main_win: Optional[MainWindow] = None
         self.hotkey_mgr: Optional[HotkeyManager] = None
+        self.worker: Optional[InitWorker] = None
+        self.qt_app.aboutToQuit.connect(self._on_about_to_quit)
 
     def run(self):
         # Check for updates BEFORE showing init window
@@ -2909,23 +3167,41 @@ class App:
         # Show status window
         self.status_win = StatusWindow(self.settings)
         self.status_win.dismissed.connect(self._on_status_dismissed)
+        self.status_win.retry_requested.connect(self._on_retry_init)
         self.status_win.show()
 
         # Start init worker
-        self.worker = InitWorker(self.data_dir, self.db)
-        self.worker.html_progress.connect(self.status_win.html_label.setText)
-        self.worker.ini_progress.connect(self.status_win.ini_label.setText)
-        self.worker.icon_progress.connect(self.status_win.icon_label.setText)
-        self.worker.download_progress.connect(self.status_win.dl_label.setText)
-        self.worker.finished.connect(self._on_init_done)
-        self.worker.start()
+        self._start_init_worker()
 
         return self.qt_app.exec()
 
+    def _start_init_worker(self):
+        if self.worker and self.worker.isRunning():
+            return
+        self.worker = InitWorker(self.data_dir, self.db)
+        if self.status_win:
+            self.worker.html_progress.connect(self.status_win.html_label.setText)
+            self.worker.ini_progress.connect(self.status_win.ini_label.setText)
+            self.worker.icon_progress.connect(self.status_win.icon_label.setText)
+            self.worker.download_progress.connect(self.status_win.dl_label.setText)
+        self.worker.finished.connect(self._on_init_done)
+        self.worker.start()
+
+    def _on_retry_init(self):
+        self._start_init_worker()
+
+    def _on_about_to_quit(self):
+        if self.worker and self.worker.isRunning():
+            self.worker.requestInterruption()
+            self.worker.wait(2000)
+
     def _on_init_done(self, success: bool):
         self.db.reload()
-        if success and self.status_win:
-            self.status_win.start_auto_close()
+        if self.status_win:
+            if success:
+                self.status_win.start_auto_close()
+            else:
+                self.status_win.show_failure()
 
     def _on_status_dismissed(self):
         self.status_win = None
